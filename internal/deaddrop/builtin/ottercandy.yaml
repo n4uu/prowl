@@ -1,0 +1,46 @@
+# Polygon C2 resolvers behind the October 2026 fake-interview chain
+# (DPRK, Contagious Interview; the RAT is tracked as OtterCandy).
+#
+# The loader and the RAT both call get(bytes32) on a contract with a
+# 31-character hex key and connect to whatever URL comes back. Each contract
+# holds two keys with the same value: the hex key the malware uses and a
+# label for the operator ("team1", "team2", "team3", "team9", "team10",
+# "collector"). Every write emits UrlSet(bytes32 indexed key, string url),
+# so the log history is the C2 history.
+#
+#   polygon_resolvers  the contracts, with the block they were created in
+#   polygon_wallets    operator wallets; a nonce above known_nonce means
+#                      new deployments or funding since the last check
+
+name: ottercandy
+
+polygon_resolvers:
+  - address: "0x4917f0f44be927e6e8b5e4c904a9dd98bfae8b76"
+    label: team1
+    from_block: 93964717
+  - address: "0x5c00998365a57cd53ab5ea2963689a158dff6301"
+    label: team2
+    from_block: 93964724
+  - address: "0x1a9700e5d74f64429594df53efcb6bc8c3936cb5"
+    label: team3  # the key in the 21 October 2026 loader and RAT
+    from_block: 93964730
+  - address: "0x05a071fcccb797cff4eedce28d0ae9c01444dc1a"
+    label: team9
+    from_block: 93964736
+  - address: "0xf4da4843ded8e82f3e7bd25290f4445000a4c4dd"
+    label: team10
+    from_block: 93964742
+  - address: "0xb5a3db644aad5124b17bf96c3782d5d7623b89fd"
+    label: collector  # read by PrintHost.exe
+    from_block: 94416840
+
+polygon_wallets:
+  - address: "0x62306bbaac0508d3be1647adeadc74ca43cacb41"
+    label: paid the five team deployers 0.9 POL each on 17 September 2026
+    known_nonce: 30
+  - address: "0x3f2e269d81d34b6bde3962db61806dc003129cbc"
+    label: team9 deployer, also paid the collector deployer
+    known_nonce: 7
+  - address: "0xb8c9ea1136c4ddc8bd96b1f6674c1469546e27dd"
+    label: collector deployer and owner
+    known_nonce: 9

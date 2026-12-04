@@ -445,6 +445,8 @@ func runDeaddrop(ctx context.Context, args []string) error {
 	cfgName := fs.String("config", "polinrider", "builtin dead-drop list or a YAML file")
 	jsonOut := fs.String("json", "", "write the full report as JSON to this file")
 	csvOut := fs.String("csv", "", "write one row per C2 period as CSV to this file")
+	resCSV := fs.String("resolvers-csv", "", "write every Polygon resolver write as CSV to this file")
+	polyRPC := fs.String("polygon-rpc", "", "Polygon JSON-RPC endpoint that serves old logs (default: Tenderly public gateway)")
 	cacheDir := fs.String("cache", "", "cache responses in this directory (replay with -offline)")
 	offline := fs.Bool("offline", false, "use only the cache")
 	quiet := fs.Bool("q", false, "no text summary")
@@ -465,7 +467,7 @@ func runDeaddrop(ctx context.Context, args []string) error {
 	c.UserAgent = "prowl/" + version + " (+https://github.com/n4uu/prowl)"
 	c.MinInterval["eth.blockscout.com"] = 300 * time.Millisecond
 	c.MinInterval["api.trongrid.io"] = 300 * time.Millisecond
-	w := &deaddrop.Watcher{C: c}
+	w := &deaddrop.Watcher{C: c, E: deaddrop.Endpoints{PolygonRPC: *polyRPC}}
 	r := w.Run(ctx, cfg)
 	if !*quiet {
 		deaddrop.WriteText(os.Stdout, r)
@@ -486,7 +488,23 @@ func runDeaddrop(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	if *resCSV != "" {
+		f, err := os.Create(*resCSV)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := deaddrop.WriteResolverCSV(f, r); err != nil {
+			return err
+		}
+	}
 	for _, x := range r.Wallets {
+		if x.Error != "" {
+			return fmt.Errorf("deaddrop: %s: %s", x.Address, x.Error)
+		}
+	}
+	// A partial log scan would publish a history with holes in it.
+	for _, x := range r.Resolvers {
 		if x.Error != "" {
 			return fmt.Errorf("deaddrop: %s: %s", x.Address, x.Error)
 		}

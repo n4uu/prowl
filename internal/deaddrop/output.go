@@ -78,6 +78,43 @@ func WriteText(out io.Writer, r *Report) {
 		}
 		fmt.Fprintln(out)
 	}
+	writeResolvers(out, r)
+}
+
+func writeResolvers(out io.Writer, r *Report) {
+	for _, x := range r.Resolvers {
+		fmt.Fprintf(out, "\nPolygon resolver %s  (%s)\n", x.Address, x.Label)
+		if x.Error != "" {
+			fmt.Fprintf(out, "  error: %s\n", x.Error)
+		}
+		if !x.Created.IsZero() {
+			fmt.Fprintf(out, "  created %s, owner %s, %d writes\n", x.Created.Format("2006-01-02 15:04"), x.Owner, len(x.Sets))
+		}
+		for _, k := range x.Keys {
+			live := ""
+			if k.Live != "" && k.Live != k.URL {
+				live = "  (get() returns " + defangURL(k.Live) + ")"
+			}
+			fmt.Fprintf(out, "  %-32s %s since %s, %s%s\n", k.Key, defangURL(k.URL), k.Since.Format("2006-01-02 15:04"), plural(k.Changes, "change"), live)
+		}
+	}
+	for _, p := range r.PolyWal {
+		if p.Error != "" {
+			fmt.Fprintf(out, "\nPolygon wallet %s  error: %s\n", p.Address, p.Error)
+			continue
+		}
+		fmt.Fprintf(out, "\nPolygon wallet %s: nonce %d, %d new since %d  (%s)\n", p.Address, p.Nonce, p.New, p.KnownNonce, p.Label)
+	}
+}
+
+// defangURL defangs a URL for display: hxxp://80.190.73[.]17:5000.
+func defangURL(u string) string {
+	h := hostOf(u)
+	host, port := h, ""
+	if i := strings.LastIndexByte(h, ':'); i > 0 {
+		host, port = h[:i], h[i:]
+	}
+	return strings.Replace(strings.Replace(u, "http", "hxxp", 1), h, defang(host)+port, 1)
 }
 
 func defangC2(p Period) string {
@@ -96,6 +133,37 @@ func WriteCSV(out io.Writer, r *Report) error {
 			cur := w.Active && w.Current != nil && p.FirstBlock == w.Current.FirstBlock
 			_ = cw.Write([]string{w.Address, p.IP1, p.IP2, p.First.Format(time.RFC3339), p.Last.Format(time.RFC3339),
 				strconv.Itoa(p.Txs), strconv.FormatUint(p.FirstBlock, 10), strconv.FormatUint(p.LastBlock, 10), strconv.FormatBool(cur)})
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// WriteResolverCSV writes every write to every watched resolver, oldest
+// first: the C2 history as the contracts recorded it.
+func WriteResolverCSV(out io.Writer, r *Report) error {
+	cw := csv.NewWriter(out)
+	_ = cw.Write([]string{"contract", "label", "key", "url", "host", "time", "block", "tx", "current"})
+	for _, x := range r.Resolvers {
+		cur := map[string]string{}
+		for _, k := range x.Keys {
+			cur[k.Key] = k.URL
+		}
+		last := map[string]int{}
+		for i, s := range x.Sets {
+			last[s.Key] = i
+		}
+		for i, s := range x.Sets {
+			now := last[s.Key] == i && cur[s.Key] == s.URL
+			_ = cw.Write([]string{x.Address, x.Label, s.Key, s.URL, hostOf(s.URL), s.Time.Format(time.RFC3339),
+				strconv.FormatUint(s.Block, 10), s.Tx, strconv.FormatBool(now)})
 		}
 	}
 	cw.Flush()

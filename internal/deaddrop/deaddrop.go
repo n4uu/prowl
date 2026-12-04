@@ -1,9 +1,10 @@
 // Package deaddrop reads the blockchain dead drops a campaign's loaders
 // resolve at run time: NullReceiver wallets on Ethereum, TRON memo indexes
-// pointing to BSC transactions, and the BSC account that writes them.
+// pointing to BSC transactions, the BSC account that writes them, and
+// Polygon contracts that map a key to a C2 URL.
 //
-// Everything comes from public chain APIs (Blockscout, TronGrid, a BSC
-// JSON-RPC node). Nothing touches the operator's servers, and stages are
+// Everything comes from public chain APIs (Blockscout, TronGrid, BSC and
+// Polygon JSON-RPC nodes). Nothing touches the operator's servers, and stages are
 // never fetched or decrypted: the report carries addresses, transaction
 // hashes and timestamps only.
 package deaddrop
@@ -30,6 +31,9 @@ type Config struct {
 	BSCIndexes  []Watch     `yaml:"bsc_indexes"`
 	TronIndexes []Watch     `yaml:"tron_indexes"`
 	BSCWriters  []BSCWriter `yaml:"bsc_writers"`
+	// PolygonResolvers are contracts whose get(bytes32) returns a C2 URL.
+	PolygonResolvers []Resolver      `yaml:"polygon_resolvers"`
+	PolygonWallets   []PolygonWallet `yaml:"polygon_wallets"`
 }
 
 // Watch is one address and why it is on the list.
@@ -74,6 +78,16 @@ func Load(nameOrPath string) (*Config, error) {
 	for _, w := range c.BSCWriters {
 		if !isEthAddress(w.Address) {
 			return nil, fmt.Errorf("deaddrop config: %q is not a BSC address", w.Address)
+		}
+	}
+	for _, w := range c.PolygonResolvers {
+		if !isEthAddress(w.Address) {
+			return nil, fmt.Errorf("deaddrop config: %q is not a Polygon address", w.Address)
+		}
+	}
+	for _, w := range c.PolygonWallets {
+		if !isEthAddress(w.Address) {
+			return nil, fmt.Errorf("deaddrop config: %q is not a Polygon address", w.Address)
 		}
 	}
 	for _, w := range c.TronIndexes {

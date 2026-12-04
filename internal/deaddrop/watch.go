@@ -21,6 +21,9 @@ type Endpoints struct {
 	Blockscout string // Etherscan-compatible API, default https://eth.blockscout.com/api
 	TronGrid   string // default https://api.trongrid.io
 	BSCRPC     string // default https://bsc-dataseed.binance.org/
+	// PolygonRPC must serve eth_getLogs over old blocks; the Tenderly public
+	// gateway does, publicnode's free tier keeps only recent state.
+	PolygonRPC string // default https://gateway.tenderly.co/public/polygon
 }
 
 func (e Endpoints) withDefaults() Endpoints {
@@ -33,6 +36,9 @@ func (e Endpoints) withDefaults() Endpoints {
 	if e.BSCRPC == "" {
 		e.BSCRPC = "https://bsc-dataseed.binance.org/"
 	}
+	if e.PolygonRPC == "" {
+		e.PolygonRPC = "https://gateway.tenderly.co/public/polygon"
+	}
 	return e
 }
 
@@ -41,6 +47,8 @@ type Watcher struct {
 	C   *source.Client
 	E   Endpoints
 	Now func() time.Time
+	// PolygonWorkers is how many eth_getLogs windows run at once (default 4).
+	PolygonWorkers int
 }
 
 // Period is a run of consecutive transactions publishing the same C2.
@@ -110,12 +118,14 @@ type WriterReport struct {
 
 // Report is the whole watch.
 type Report struct {
-	Name      string         `json:"name"`
-	Generated time.Time      `json:"generated"`
-	Wallets   []WalletReport `json:"nullreceiver"`
-	Indexes   []IndexReport  `json:"bsc_indexes"`
-	Tron      []TronReport   `json:"tron_indexes"`
-	Writers   []WriterReport `json:"bsc_writers"`
+	Name      string                `json:"name"`
+	Generated time.Time             `json:"generated"`
+	Wallets   []WalletReport        `json:"nullreceiver"`
+	Indexes   []IndexReport         `json:"bsc_indexes"`
+	Tron      []TronReport          `json:"tron_indexes"`
+	Writers   []WriterReport        `json:"bsc_writers"`
+	Resolvers []ResolverReport      `json:"polygon_resolvers,omitempty"`
+	PolyWal   []PolygonWalletReport `json:"polygon_wallets,omitempty"`
 }
 
 // Run reads every dead drop in the config. Errors are recorded per address
@@ -148,6 +158,12 @@ func (w *Watcher) Run(ctx context.Context, cfg *Config) *Report {
 			}
 		}
 		r.Writers = append(r.Writers, wr)
+	}
+	if len(cfg.PolygonResolvers) > 0 {
+		r.Resolvers = w.resolvers(ctx, e, cfg.PolygonResolvers)
+	}
+	for _, x := range cfg.PolygonWallets {
+		r.PolyWal = append(r.PolyWal, w.polygonWallet(ctx, e, x))
 	}
 	return r
 }
