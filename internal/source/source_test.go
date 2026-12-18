@@ -159,3 +159,19 @@ func TestCymru(t *testing.T) {
 		t.Errorf("v6: %+v %v", a, err)
 	}
 }
+
+func TestRetryAfter(t *testing.T) {
+	for _, c := range []struct {
+		v    string
+		want time.Duration
+		ok   bool
+	}{{"3", 3 * time.Second, true}, {"600", time.Minute, true}, {"", 0, false}, {"Wed, 21 Oct 2026 07:28:00 GMT", 0, false}} {
+		h := http.Header{}
+		if c.v != "" {
+			h.Set("Retry-After", c.v)
+		}
+		if got, ok := retryAfter(h); got != c.want || ok != c.ok {
+			t.Errorf("%q: got %v %v", c.v, got, ok)
+		}
+	}
+}

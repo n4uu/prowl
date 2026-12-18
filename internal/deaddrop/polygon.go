@@ -73,7 +73,10 @@ type ResolverReport struct {
 	// first.
 	Hosts      []string  `json:"hosts"`
 	LastUpdate time.Time `json:"last_update,omitempty"`
-	Error      string    `json:"error,omitempty"`
+	// ScannedTo is the last block whose logs are in Sets, so the next run
+	// can start after it.
+	ScannedTo uint64 `json:"scanned_to,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // PolygonWalletReport is one watched operator wallet.
@@ -96,9 +99,22 @@ type polyLog struct {
 	LogIndex       string   `json:"logIndex"`
 }
 
+// polyRPC calls the Polygon node. Reads of current state (eth_call,
+// nonces, the head) fall back to e.PolygonFallback when the main node
+// fails or is rate-limiting; old logs only come from the main node.
 func (w *Watcher) polyRPC(ctx context.Context, e Endpoints, method string, params ...any) (json.RawMessage, error) {
+	res, err := w.polyRPCAt(ctx, e.PolygonRPC, method, params...)
+	if err != nil && method != "eth_getLogs" && e.PolygonFallback != "" && e.PolygonFallback != e.PolygonRPC {
+		if res2, err2 := w.polyRPCAt(ctx, e.PolygonFallback, method, params...); err2 == nil {
+			return res2, nil
+		}
+	}
+	return res, err
+}
+
+func (w *Watcher) polyRPCAt(ctx context.Context, endpoint, method string, params ...any) (json.RawMessage, error) {
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-	raw, _, err := w.C.Do(ctx, source.Request{Method: http.MethodPost, URL: e.PolygonRPC, Body: body,
+	raw, _, err := w.C.Do(ctx, source.Request{Method: http.MethodPost, URL: endpoint, Body: body,
 		Header: http.Header{"Content-Type": {"application/json"}}})
 	if err != nil {
 		return nil, err
@@ -118,9 +134,9 @@ func (w *Watcher) polyRPC(ctx context.Context, e Endpoints, method string, param
 	return resp.Result, nil
 }
 
-// resolverLogs pulls every UrlSet and OwnershipTransferred event the
-// resolvers emitted, one 10,000-block window at a time.
-func (w *Watcher) resolverLogs(ctx context.Context, e Endpoints, rs []Resolver) ([]polyLog, uint64, error) {
+// scanLogs pulls every log the addresses emitted with one of the topics
+// from block `from` to the head, one 10,000-block window at a time.
+func (w *Watcher) scanLogs(ctx context.Context, e Endpoints, addrs []string, topics []string, from uint64) ([]polyLog, uint64, error) {
 	raw, err := w.polyRPC(ctx, e, "eth_blockNumber")
 	if err != nil {
 		return nil, 0, err
@@ -131,14 +147,7 @@ func (w *Watcher) resolverLogs(ctx context.Context, e Endpoints, rs []Resolver) 
 	if head == 0 {
 		return nil, 0, fmt.Errorf("polygon rpc: bad block number %s", raw)
 	}
-	from := head
-	addrs := make([]string, 0, len(rs))
-	for _, r := range rs {
-		addrs = append(addrs, strings.ToLower(r.Address))
-		if r.FromBlock < from {
-			from = r.FromBlock
-		}
-	}
+
 	type window struct{ lo, hi uint64 }
 	var windows []window
 	for lo := from; lo <= head; lo += logWindow {
@@ -166,7 +175,7 @@ func (w *Watcher) resolverLogs(ctx context.Context, e Endpoints, rs []Resolver) 
 			for win := range next {
 				filter := map[string]any{
 					"address":   addrs,
-					"topics":    []any{[]string{topicUrlSet, topicOwnerChanged}},
+					"topics":    []any{topics},
 					"fromBlock": fmt.Sprintf("0x%x", win.lo),
 					"toBlock":   fmt.Sprintf("0x%x", win.hi),
 				}
@@ -253,17 +262,64 @@ func hostOf(u string) string {
 	return p.Host
 }
 
-func (w *Watcher) resolvers(ctx context.Context, e Endpoints, rs []Resolver) []ResolverReport {
+// resumeFrom is the first block a scan still has to read: one past what a
+// previous report covered, or the configured start.
+func resumeFrom(configured, scannedTo uint64, blocks []uint64) uint64 {
+	if scannedTo > 0 {
+		return scannedTo + 1
+	}
+	// Reports from v0.3.0 don't record how far they scanned. Their last
+	// write is a safe lower bound; anything before it is already there.
+	var last uint64
+	for _, b := range blocks {
+		if b > last {
+			last = b
+		}
+	}
+	if last > configured {
+		return last
+	}
+	return configured
+}
+
+func (w *Watcher) resolvers(ctx context.Context, e Endpoints, rs []Resolver, prev []ResolverReport) []ResolverReport {
 	reps := make([]ResolverReport, len(rs))
 	idx := map[string]int{}
-	for i, r := range rs {
-		reps[i] = ResolverReport{Address: strings.ToLower(r.Address), Label: r.Label, Sets: []URLSet{}, Keys: []KeyState{}, Hosts: []string{}}
-		idx[reps[i].Address] = i
+	old := map[string]ResolverReport{}
+	for _, p := range prev {
+		if p.Error == "" {
+			old[strings.ToLower(p.Address)] = p
+		}
 	}
-	logs, _, err := w.resolverLogs(ctx, e, rs)
-	if err != nil {
-		for i := range reps {
+	addrs := make([]string, 0, len(rs))
+	var from uint64
+	seen := map[string]bool{}
+	for i, r := range rs {
+		a := strings.ToLower(r.Address)
+		reps[i] = ResolverReport{Address: a, Label: r.Label, Sets: []URLSet{}, Keys: []KeyState{}, Hosts: []string{}}
+		start := r.FromBlock
+		if p, ok := old[a]; ok {
+			reps[i].Owner, reps[i].Created = p.Owner, p.Created
+			var blocks []uint64
+			for _, st := range p.Sets {
+				reps[i].Sets = append(reps[i].Sets, st)
+				seen[a+st.Tx+st.Key] = true
+				blocks = append(blocks, st.Block)
+			}
+			start = resumeFrom(r.FromBlock, p.ScannedTo, blocks)
+		}
+		if i == 0 || start < from {
+			from = start
+		}
+		idx[a] = i
+		addrs = append(addrs, a)
+	}
+	logs, head, err := w.scanLogs(ctx, e, addrs, []string{topicUrlSet, topicOwnerChanged}, from)
+	for i := range reps {
+		if err != nil {
 			reps[i].Error = err.Error()
+		} else {
+			reps[i].ScannedTo = head
 		}
 	}
 	for _, l := range logs {
@@ -289,7 +345,12 @@ func (w *Watcher) resolvers(ctx context.Context, e Endpoints, rs []Resolver) []R
 			if err != nil {
 				continue
 			}
-			rep.Sets = append(rep.Sets, URLSet{Time: ts, Block: hexUint(l.BlockNumber), Key: DecodeKey(l.Topics[1]), URL: u, Tx: l.TxHash})
+			k := DecodeKey(l.Topics[1])
+			if seen[rep.Address+l.TxHash+k] {
+				continue
+			}
+			seen[rep.Address+l.TxHash+k] = true
+			rep.Sets = append(rep.Sets, URLSet{Time: ts, Block: hexUint(l.BlockNumber), Key: k, URL: u, Tx: l.TxHash})
 		}
 	}
 	for i := range reps {
@@ -342,4 +403,127 @@ func (w *Watcher) polygonWallet(ctx context.Context, e Endpoints, x PolygonWalle
 	rep.Nonce = hexUint(h)
 	rep.New = int64(rep.Nonce) - int64(x.KnownNonce)
 	return rep
+}
+
+// DecodeABIStrings reads ABI-encoded data made only of strings, such as
+// the (old, new) pair a feed contract emits.
+func DecodeABIStrings(h string) ([]string, error) {
+	b, err := hex.DecodeString(strings.TrimPrefix(h, "0x"))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) < 64 {
+		return nil, fmt.Errorf("abi strings: %d bytes", len(b))
+	}
+	head := beUint(b[24:32])
+	if head == 0 || head%32 != 0 || head > uint64(len(b)) {
+		return nil, fmt.Errorf("abi strings: bad head size %d", head)
+	}
+	var out []string
+	for i := uint64(0); i < head/32; i++ {
+		off := beUint(b[i*32+24 : i*32+32])
+		if off+32 > uint64(len(b)) {
+			return nil, fmt.Errorf("abi strings: offset %d out of range", off)
+		}
+		n := beUint(b[off+24 : off+32])
+		if off+32+n > uint64(len(b)) {
+			return nil, fmt.Errorf("abi strings: length %d out of range", n)
+		}
+		out = append(out, string(b[off+32:off+32+n]))
+	}
+	return out, nil
+}
+
+// Feed is a contract that announces each new value in an event rather than
+// storing it under a key, like the panel-domain contract of the ErrTraffic
+// ClickFix kit, which emits (old, new) on every change.
+type Feed struct {
+	Address   string `yaml:"address"`
+	Label     string `yaml:"label"`
+	Topic     string `yaml:"topic"`
+	Getter    string `yaml:"getter"` // 4-byte selector returning the current value, optional
+	FromBlock uint64 `yaml:"from_block"`
+}
+
+// FeedValue is one change a feed announced.
+type FeedValue struct {
+	Time     time.Time `json:"time"`
+	Block    uint64    `json:"block"`
+	Value    string    `json:"value"`
+	Previous string    `json:"previous,omitempty"`
+	Tx       string    `json:"tx"`
+}
+
+// FeedReport is one feed contract.
+type FeedReport struct {
+	Address string      `json:"address"`
+	Label   string      `json:"label"`
+	Values  []FeedValue `json:"values"`
+	Current string      `json:"current,omitempty"`
+	Since   time.Time   `json:"since,omitempty"`
+	// Live is what the getter returns at report time; it should equal Current.
+	Live      string `json:"live,omitempty"`
+	ScannedTo uint64 `json:"scanned_to,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+func (w *Watcher) feeds(ctx context.Context, e Endpoints, fs []Feed, prev []FeedReport) []FeedReport {
+	old := map[string]FeedReport{}
+	for _, p := range prev {
+		if p.Error == "" {
+			old[strings.ToLower(p.Address)] = p
+		}
+	}
+	out := make([]FeedReport, 0, len(fs))
+	for _, f := range fs {
+		a := strings.ToLower(f.Address)
+		rep := FeedReport{Address: a, Label: f.Label, Values: []FeedValue{}}
+		seen := map[string]bool{}
+		from := f.FromBlock
+		if p, ok := old[a]; ok {
+			var blocks []uint64
+			for _, v := range p.Values {
+				rep.Values = append(rep.Values, v)
+				seen[v.Tx+v.Value] = true
+				blocks = append(blocks, v.Block)
+			}
+			from = resumeFrom(f.FromBlock, p.ScannedTo, blocks)
+		}
+		logs, head, err := w.scanLogs(ctx, e, []string{a}, []string{strings.ToLower(f.Topic)}, from)
+		if err != nil {
+			rep.Error = err.Error()
+		} else {
+			rep.ScannedTo = head
+		}
+		for _, l := range logs {
+			vals, err := DecodeABIStrings(l.Data)
+			if err != nil || len(vals) == 0 {
+				continue
+			}
+			v := FeedValue{Time: time.Unix(int64(hexUint(l.BlockTimestamp)), 0).UTC(), Block: hexUint(l.BlockNumber), Value: vals[len(vals)-1], Tx: l.TxHash}
+			if len(vals) > 1 {
+				v.Previous = vals[0]
+			}
+			if seen[v.Tx+v.Value] {
+				continue
+			}
+			seen[v.Tx+v.Value] = true
+			rep.Values = append(rep.Values, v)
+		}
+		sort.SliceStable(rep.Values, func(i, j int) bool { return rep.Values[i].Block < rep.Values[j].Block })
+		if n := len(rep.Values); n > 0 {
+			rep.Current, rep.Since = rep.Values[n-1].Value, rep.Values[n-1].Time
+		}
+		if f.Getter != "" {
+			call := map[string]string{"to": a, "data": "0x" + strings.TrimPrefix(f.Getter, "0x")}
+			if raw, err := w.polyRPC(ctx, e, "eth_call", call, "latest"); err == nil {
+				var h string
+				if json.Unmarshal(raw, &h) == nil {
+					rep.Live, _ = DecodeABIString(h)
+				}
+			}
+		}
+		out = append(out, rep)
+	}
+	return out
 }

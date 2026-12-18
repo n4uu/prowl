@@ -24,6 +24,8 @@ type Endpoints struct {
 	// PolygonRPC must serve eth_getLogs over old blocks; the Tenderly public
 	// gateway does, publicnode's free tier keeps only recent state.
 	PolygonRPC string // default https://gateway.tenderly.co/public/polygon
+	// PolygonFallback answers reads of current state when PolygonRPC fails.
+	PolygonFallback string // default https://polygon-bor.publicnode.com
 }
 
 func (e Endpoints) withDefaults() Endpoints {
@@ -39,6 +41,9 @@ func (e Endpoints) withDefaults() Endpoints {
 	if e.PolygonRPC == "" {
 		e.PolygonRPC = "https://gateway.tenderly.co/public/polygon"
 	}
+	if e.PolygonFallback == "" {
+		e.PolygonFallback = "https://polygon-bor.publicnode.com"
+	}
 	return e
 }
 
@@ -49,6 +54,9 @@ type Watcher struct {
 	Now func() time.Time
 	// PolygonWorkers is how many eth_getLogs windows run at once (default 4).
 	PolygonWorkers int
+	// Prev is the report of an earlier run. Polygon log scans resume after
+	// the block it reached instead of starting from the deployment.
+	Prev *Report
 }
 
 // Period is a run of consecutive transactions publishing the same C2.
@@ -126,6 +134,7 @@ type Report struct {
 	Writers   []WriterReport        `json:"bsc_writers"`
 	Resolvers []ResolverReport      `json:"polygon_resolvers,omitempty"`
 	PolyWal   []PolygonWalletReport `json:"polygon_wallets,omitempty"`
+	Feeds     []FeedReport          `json:"polygon_feeds,omitempty"`
 }
 
 // Run reads every dead drop in the config. Errors are recorded per address
@@ -159,8 +168,15 @@ func (w *Watcher) Run(ctx context.Context, cfg *Config) *Report {
 		}
 		r.Writers = append(r.Writers, wr)
 	}
+	var prev Report
+	if w.Prev != nil {
+		prev = *w.Prev
+	}
 	if len(cfg.PolygonResolvers) > 0 {
-		r.Resolvers = w.resolvers(ctx, e, cfg.PolygonResolvers)
+		r.Resolvers = w.resolvers(ctx, e, cfg.PolygonResolvers, prev.Resolvers)
+	}
+	if len(cfg.PolygonFeeds) > 0 {
+		r.Feeds = w.feeds(ctx, e, cfg.PolygonFeeds, prev.Feeds)
 	}
 	for _, x := range cfg.PolygonWallets {
 		r.PolyWal = append(r.PolyWal, w.polygonWallet(ctx, e, x))

@@ -447,6 +447,8 @@ func runDeaddrop(ctx context.Context, args []string) error {
 	csvOut := fs.String("csv", "", "write one row per C2 period as CSV to this file")
 	resCSV := fs.String("resolvers-csv", "", "write every Polygon resolver write as CSV to this file")
 	polyRPC := fs.String("polygon-rpc", "", "Polygon JSON-RPC endpoint that serves old logs (default: Tenderly public gateway)")
+	feedCSV := fs.String("feeds-csv", "", "write every value of every Polygon feed as CSV to this file")
+	prevJSON := fs.String("prev", "", "an earlier -json report: Polygon log scans resume where it stopped")
 	cacheDir := fs.String("cache", "", "cache responses in this directory (replay with -offline)")
 	offline := fs.Bool("offline", false, "use only the cache")
 	quiet := fs.Bool("q", false, "no text summary")
@@ -468,6 +470,17 @@ func runDeaddrop(ctx context.Context, args []string) error {
 	c.MinInterval["eth.blockscout.com"] = 300 * time.Millisecond
 	c.MinInterval["api.trongrid.io"] = 300 * time.Millisecond
 	w := &deaddrop.Watcher{C: c, E: deaddrop.Endpoints{PolygonRPC: *polyRPC}}
+	if *prevJSON != "" {
+		b, err := os.ReadFile(*prevJSON)
+		if err != nil {
+			return err
+		}
+		var prev deaddrop.Report
+		if err := json.Unmarshal(b, &prev); err != nil {
+			return fmt.Errorf("-prev %s: %w", *prevJSON, err)
+		}
+		w.Prev = &prev
+	}
 	r := w.Run(ctx, cfg)
 	if !*quiet {
 		deaddrop.WriteText(os.Stdout, r)
@@ -498,7 +511,22 @@ func runDeaddrop(ctx context.Context, args []string) error {
 			return err
 		}
 	}
+	if *feedCSV != "" {
+		f, err := os.Create(*feedCSV)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if err := deaddrop.WriteFeedCSV(f, r); err != nil {
+			return err
+		}
+	}
 	for _, x := range r.Wallets {
+		if x.Error != "" {
+			return fmt.Errorf("deaddrop: %s: %s", x.Address, x.Error)
+		}
+	}
+	for _, x := range r.Feeds {
 		if x.Error != "" {
 			return fmt.Errorf("deaddrop: %s: %s", x.Address, x.Error)
 		}

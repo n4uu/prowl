@@ -34,6 +34,8 @@ type Config struct {
 	// PolygonResolvers are contracts whose get(bytes32) returns a C2 URL.
 	PolygonResolvers []Resolver      `yaml:"polygon_resolvers"`
 	PolygonWallets   []PolygonWallet `yaml:"polygon_wallets"`
+	// PolygonFeeds are contracts that announce each new value in an event.
+	PolygonFeeds []Feed `yaml:"polygon_feeds"`
 }
 
 // Watch is one address and why it is on the list.
@@ -90,6 +92,17 @@ func Load(nameOrPath string) (*Config, error) {
 			return nil, fmt.Errorf("deaddrop config: %q is not a Polygon address", w.Address)
 		}
 	}
+	for _, f := range c.PolygonFeeds {
+		if !isEthAddress(f.Address) {
+			return nil, fmt.Errorf("deaddrop config: %q is not a Polygon address", f.Address)
+		}
+		if t := strings.TrimPrefix(f.Topic, "0x"); len(t) != 64 || !isHex(t) {
+			return nil, fmt.Errorf("deaddrop config: feed %s: topic must be 32 bytes of hex", f.Address)
+		}
+		if g := strings.TrimPrefix(f.Getter, "0x"); g != "" && (len(g) != 8 || !isHex(g)) {
+			return nil, fmt.Errorf("deaddrop config: feed %s: getter must be a 4-byte selector", f.Address)
+		}
+	}
 	for _, w := range c.TronIndexes {
 		if len(w.Address) != 34 || w.Address[0] != 'T' {
 			return nil, fmt.Errorf("deaddrop config: %q is not a TRON address", w.Address)
@@ -104,6 +117,15 @@ func isEthAddress(s string) bool {
 	}
 	for _, r := range s[2:] {
 		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
+			return false
+		}
+	}
+	return true
+}
+
+func isHex(s string) bool {
+	for _, c := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", c) {
 			return false
 		}
 	}

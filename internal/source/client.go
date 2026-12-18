@@ -20,6 +20,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -226,15 +228,20 @@ func (c *Client) Do(ctx context.Context, req Request) ([]byte, int, error) {
 		c.mu.Lock()
 		st.Requests++
 		c.mu.Unlock()
-		body, status, err = c.once(ctx, req)
+		var hdr http.Header
+		body, status, hdr, err = c.once(ctx, req)
 		retryable := err != nil || status == 429 || status >= 500
 		if !retryable || attempt >= c.Retries {
 			break
 		}
+		wait := backoff
+		if d, ok := retryAfter(hdr); ok && status == 429 {
+			wait = d
+		}
 		select {
 		case <-ctx.Done():
 			return nil, 0, ctx.Err()
-		case <-time.After(backoff):
+		case <-time.After(wait):
 		}
 		backoff *= 2
 	}
@@ -256,14 +263,31 @@ func (c *Client) Do(ctx context.Context, req Request) ([]byte, int, error) {
 	return body, status, nil
 }
 
-func (c *Client) once(ctx context.Context, req Request) ([]byte, int, error) {
+// retryAfter reads a Retry-After header given in seconds, capped at a
+// minute so one slow host can't stall a whole run.
+func retryAfter(h http.Header) (time.Duration, bool) {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	if n > 60 {
+		n = 60
+	}
+	return time.Duration(n) * time.Second, true
+}
+
+func (c *Client) once(ctx context.Context, req Request) ([]byte, int, http.Header, error) {
 	var rd io.Reader
 	if req.Body != nil {
 		rd = bytes.NewReader(req.Body)
 	}
 	hr, err := http.NewRequestWithContext(ctx, req.Method, req.URL, rd)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	hr.Header.Set("User-Agent", c.UserAgent)
 	for k, vs := range req.Header {
@@ -278,11 +302,11 @@ func (c *Client) once(ctx context.Context, req Request) ([]byte, int, error) {
 	}
 	resp, err := c.HTTP.Do(hr)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	return b, resp.StatusCode, err
+	return b, resp.StatusCode, resp.Header, err
 }
 
 func (c *Client) wait(ctx context.Context, host string) error {

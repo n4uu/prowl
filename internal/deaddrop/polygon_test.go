@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -157,5 +158,155 @@ func TestLoadOttercandy(t *testing.T) {
 	}
 	if len(c.PolygonResolvers) != 6 || len(c.PolygonWallets) != 3 {
 		t.Fatalf("config = %+v", c)
+	}
+}
+
+func abiStrings(a, b string) string {
+	enc := func(s string) string {
+		pad := (len(s) + 31) / 32 * 32
+		return fmt.Sprintf("%064x", len(s)) + hex.EncodeToString(append([]byte(s), make([]byte, pad-len(s))...))
+	}
+	ea := enc(a)
+	return "0x" + fmt.Sprintf("%064x%064x", 64, 64+len(ea)/2) + ea + enc(b)
+}
+
+func TestDecodeABIStrings(t *testing.T) {
+	got, err := DecodeABIStrings(abiStrings("https://browse.older-codes1.beer", "https://browser.older-codes.beer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0] != "https://browse.older-codes1.beer" || got[1] != "https://browser.older-codes.beer" {
+		t.Fatalf("got %q", got)
+	}
+	if _, err := DecodeABIStrings("0x00"); err == nil {
+		t.Fatal("short data accepted")
+	}
+}
+
+func TestResumeFrom(t *testing.T) {
+	if got := resumeFrom(100, 500, nil); got != 501 {
+		t.Fatalf("with scanned_to: %d", got)
+	}
+	// v0.3.0 reports carry no scanned_to: resume at the last write.
+	if got := resumeFrom(100, 0, []uint64{150, 420, 300}); got != 420 {
+		t.Fatalf("from writes: %d", got)
+	}
+	if got := resumeFrom(100, 0, nil); got != 100 {
+		t.Fatalf("nothing known: %d", got)
+	}
+}
+
+// fakePolygon answers the handful of methods the watcher uses, serving
+// logs from a fixed list and counting the eth_getLogs windows asked for.
+func fakePolygon(t *testing.T, head uint64, logs []map[string]any, call string) (*httptest.Server, *atomic.Int32) {
+	var windows atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.Unmarshal(b, &req)
+		switch req.Method {
+		case "eth_blockNumber":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":"0x%x"}`, head)
+		case "eth_getLogs":
+			windows.Add(1)
+			var f struct {
+				Address            []string
+				Topics             [][]string
+				FromBlock, ToBlock string
+			}
+			_ = json.Unmarshal(req.Params[0], &f)
+			lo, hi := hexUint(f.FromBlock), hexUint(f.ToBlock)
+			var in []map[string]any
+			for _, l := range logs {
+				n := hexUint(l["blockNumber"].(string))
+				topic := l["topics"].([]string)[0]
+				if n < lo || n > hi || len(f.Topics) == 0 || !slices.Contains(f.Topics[0], topic) || !slices.Contains(f.Address, l["address"].(string)) {
+					continue
+				}
+				in = append(in, l)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": in})
+		case "eth_call":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":1,"result":%q}`, call)
+		case "eth_getTransactionCount":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+		default:
+			t.Errorf("unexpected rpc %s", b)
+		}
+	}))
+	return srv, &windows
+}
+
+func TestResolversResumeFromPrev(t *testing.T) {
+	const contract = "0x1a9700e5d74f64429594df53efcb6bc8c3936cb5"
+	key := "0x" + EncodeKey("61d64ce104c85a222cf9006b3087965")
+	ev := func(block uint64, url string) map[string]any {
+		return map[string]any{"address": contract, "topics": []string{topicUrlSet, key}, "data": abiString(url), "blockNumber": fmt.Sprintf("0x%x", block),
+			"blockTimestamp": fmt.Sprintf("0x%x", 1790000000+block-94000000), "transactionHash": fmt.Sprintf("0x%064x", block), "logIndex": "0x0"}
+	}
+	// The old write is in the previous report; only the new one is on chain
+	// after the block that report reached.
+	logs := []map[string]any{ev(94588391, "http://80.190.73.17:5000"), ev(94599000, "http://203.0.113.5:5000")}
+	srv, windows := fakePolygon(t, 94600000, logs, abiString("http://203.0.113.5:5000"))
+	defer srv.Close()
+	prev := &Report{Resolvers: []ResolverReport{{Address: contract, Label: "team3", ScannedTo: 94590000,
+		Sets: []URLSet{{Block: 94588391, Key: "61d64ce104c85a222cf9006b3087965", URL: "http://80.190.73.17:5000", Tx: fmt.Sprintf("0x%064x", 94588391)}}}}}
+	cfg := &Config{Name: "test", PolygonResolvers: []Resolver{{Address: contract, Label: "team3", FromBlock: 93964730}}}
+	w := &Watcher{C: source.NewClient(nil, false), E: Endpoints{PolygonRPC: srv.URL, PolygonFallback: srv.URL}, Prev: prev}
+	r := w.Run(context.Background(), cfg)
+	x := r.Resolvers[0]
+	if x.Error != "" {
+		t.Fatal(x.Error)
+	}
+	if n := windows.Load(); n != 1 {
+		t.Fatalf("%d log windows, want 1 (resume after block 94590000)", n)
+	}
+	if len(x.Sets) != 2 || x.ScannedTo != 94600000 {
+		t.Fatalf("sets %+v scanned_to %d", x.Sets, x.ScannedTo)
+	}
+	if k := x.Keys[0]; k.URL != "http://203.0.113.5:5000" || k.Changes != 1 {
+		t.Fatalf("key %+v", k)
+	}
+}
+
+func TestFeeds(t *testing.T) {
+	const contract = "0xb6bc9e1d0b2fb96ab7c47e04cb0be477410bc1f2"
+	const topic = "0x0e540ff014403c501655ba5fcd7f36ec5f6df99f851e513e7d6c4c93da112174"
+	ev := func(block uint64, old, cur string) map[string]any {
+		return map[string]any{"address": contract, "topics": []string{topic}, "data": abiStrings(old, cur), "blockNumber": fmt.Sprintf("0x%x", block),
+			"blockTimestamp": fmt.Sprintf("0x%x", 1780000000+block-88000000), "transactionHash": fmt.Sprintf("0x%064x", block), "logIndex": "0x0"}
+	}
+	logs := []map[string]any{
+		ev(88228801, "https://first.example", "https://second.example"),
+		ev(88287707, "https://second.example", "https://third.example"),
+		// another contract's event with the same topic must not leak in
+		{"address": "0x0000000000000000000000000000000000000001", "topics": []string{topic}, "data": abiStrings("a", "b"), "blockNumber": "0x5423c00", "blockTimestamp": "0x1", "transactionHash": "0x01", "logIndex": "0x0"},
+	}
+	srv, windows := fakePolygon(t, 88300000, logs, abiString("https://third.example"))
+	defer srv.Close()
+	cfg := &Config{Name: "test", PolygonFeeds: []Feed{{Address: "0xB6bC9e1D0b2fB96Ab7C47E04Cb0BE477410bC1f2", Label: "panel", Topic: topic, Getter: "b68d1809", FromBlock: 88200000}}}
+	w := &Watcher{C: source.NewClient(nil, false), E: Endpoints{PolygonRPC: srv.URL, PolygonFallback: srv.URL}}
+	r := w.Run(context.Background(), cfg)
+	f := r.Feeds[0]
+	if f.Error != "" {
+		t.Fatal(f.Error)
+	}
+	// Blocks 88,200,000 to 88,300,000 inclusive: ten full windows and one
+	// of a single block.
+	if n := windows.Load(); n != 11 {
+		t.Fatalf("%d windows, want 11", n)
+	}
+	if len(f.Values) != 2 || f.Values[0].Previous != "https://first.example" || f.Current != "https://third.example" || f.Live != f.Current || f.ScannedTo != 88300000 {
+		t.Fatalf("feed %+v", f)
+	}
+	// A second run from that report reads no history again.
+	windows.Store(0)
+	w.Prev = r
+	r2 := w.Run(context.Background(), cfg)
+	if n := windows.Load(); n != 0 || len(r2.Feeds[0].Values) != 2 {
+		t.Fatalf("resume: %d windows, %d values", n, len(r2.Feeds[0].Values))
 	}
 }

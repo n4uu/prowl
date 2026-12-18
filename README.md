@@ -251,7 +251,7 @@ BSC index 0x596dcc9fda875309ff85eba09cf5a97d8c7691bb  (Ethereum index for BSC st
 BSC writer 0x9bc1355344b54dedf3e44296916ed15653844509: next nonce 351, 51 transactions after nonce 297 that no watched index points to (indexed from Ethereum: [325 338])
 ```
 
-Five kinds of dead drop are understood:
+Six kinds of dead drop are understood:
 
 - **NullReceiver** (Ethereum). A zero-value transaction from the operator's
   wallet to an address that isn't one: bytes 0-3 and 4-7 of the recipient
@@ -279,6 +279,11 @@ Five kinds of dead drop are understood:
   created, so the output is the C2 history per key, and checks it against
   what `get()` returns now. Operator wallets are watched by nonce, the same
   way as the BSC writer: a jump means a new contract or a new funding round.
+- **Polygon feeds.** A contract that announces each new value in an event
+  instead of storing it under a key. The ErrTraffic ClickFix kit's panel
+  contract emits `(old domain, new domain)` on every change, about every
+  three days; prowl replays the events into a dated list and checks the
+  last one against the contract's getter.
 
 ```
 $ prowl deaddrop -config ottercandy -resolvers-csv resolvers.csv
@@ -287,13 +292,25 @@ Polygon resolver 0x1a9700e5d74f64429594df53efcb6bc8c3936cb5  (team3)
   61d64ce104c85a222cf9006b3087965  hxxp://80.190.73[.]17:5000 since 2026-09-28 09:28, 3 changes
   team3                            hxxp://80.190.73[.]17:5000 since 2026-09-28 09:28, 3 changes
 ...
+Polygon feed 0xb6bc9e1d0b2fb96ab7c47e04cb0be477410bc1f2  (ErrTraffic overlay panel domain, ...)
+  hxxps://browser.older-codes[.]beer since 2026-12-14 06:51, 63 values
 Polygon wallet 0x62306bbaac0508d3be1647adeadc74ca43cacb41: nonce 30, 0 new since 30  (paid the five team deployers ...)
+```
+
+Reading every log since a deployment takes hundreds of requests. Pass the
+previous `-json` report with `-prev` and the scans start after the block it
+reached, which on a six-hour schedule is a handful of requests:
+
+```
+$ prowl deaddrop -config ottercandy -prev last.json -json now.json -feeds-csv panel.csv
 ```
 
 The lists live in `internal/deaddrop/builtin/` (`polinrider`, `ottercandy`);
 `-config file.yaml` takes your own. Only Blockscout, TronGrid and public BSC
 and Polygon nodes are contacted. Old Polygon logs need a node that keeps
-them; the default is Tenderly's public gateway, `-polygon-rpc` sets another. Stages are never downloaded or decrypted and the C2 servers
+them; the default is Tenderly's public gateway, `-polygon-rpc` sets another.
+Reads of current state fall back to publicnode when that node is rate-limiting,
+and a `Retry-After` from any API is honoured. Stages are never downloaded or decrypted and the C2 servers
 are never touched, so this is safe to run from CI on a schedule.
 
 ## Reproducible hunts

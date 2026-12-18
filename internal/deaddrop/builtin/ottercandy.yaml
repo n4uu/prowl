@@ -44,3 +44,14 @@ polygon_wallets:
   - address: "0xb8c9ea1136c4ddc8bd96b1f6674c1469546e27dd"
     label: collector deployer and owner
     known_nonce: 9
+
+# The ClickFix overlay team1 rents (ErrTraffic, per Newton Paul and SEAL)
+# reads its panel domain from this contract. Every change emits
+# (old domain, new domain). It belongs to the kit's operator, not to the
+# DPRK operator: watch it to follow the lure, not the implant.
+polygon_feeds:
+  - address: "0xB6bC9e1D0b2fB96Ab7C47E04Cb0BE477410bC1f2"
+    label: "ErrTraffic overlay panel domain, read by the fake captcha on compromised WordPress sites"
+    topic: "0x0e540ff014403c501655ba5fcd7f36ec5f6df99f851e513e7d6c4c93da112174"
+    getter: "b68d1809"
+    from_block: 87956872

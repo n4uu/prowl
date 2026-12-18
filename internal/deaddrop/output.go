@@ -98,6 +98,19 @@ func writeResolvers(out io.Writer, r *Report) {
 			fmt.Fprintf(out, "  %-32s %s since %s, %s%s\n", k.Key, defangURL(k.URL), k.Since.Format("2006-01-02 15:04"), plural(k.Changes, "change"), live)
 		}
 	}
+	for _, f := range r.Feeds {
+		fmt.Fprintf(out, "\nPolygon feed %s  (%s)\n", f.Address, f.Label)
+		if f.Error != "" {
+			fmt.Fprintf(out, "  error: %s\n", f.Error)
+		}
+		if f.Current != "" {
+			live := ""
+			if f.Live != "" && f.Live != f.Current {
+				live = "  (getter returns " + defangURL(f.Live) + ")"
+			}
+			fmt.Fprintf(out, "  %s since %s, %s%s\n", defangURL(f.Current), f.Since.Format("2006-01-02 15:04"), plural(len(f.Values), "value"), live)
+		}
+	}
 	for _, p := range r.PolyWal {
 		if p.Error != "" {
 			fmt.Fprintf(out, "\nPolygon wallet %s  error: %s\n", p.Address, p.Error)
@@ -164,6 +177,20 @@ func WriteResolverCSV(out io.Writer, r *Report) error {
 			now := last[s.Key] == i && cur[s.Key] == s.URL
 			_ = cw.Write([]string{x.Address, x.Label, s.Key, s.URL, hostOf(s.URL), s.Time.Format(time.RFC3339),
 				strconv.FormatUint(s.Block, 10), s.Tx, strconv.FormatBool(now)})
+		}
+	}
+	cw.Flush()
+	return cw.Error()
+}
+
+// WriteFeedCSV writes every value every watched feed announced, oldest first.
+func WriteFeedCSV(out io.Writer, r *Report) error {
+	cw := csv.NewWriter(out)
+	_ = cw.Write([]string{"contract", "label", "value", "previous", "time", "block", "tx", "current"})
+	for _, f := range r.Feeds {
+		for i, v := range f.Values {
+			_ = cw.Write([]string{f.Address, f.Label, v.Value, v.Previous, v.Time.Format(time.RFC3339),
+				strconv.FormatUint(v.Block, 10), v.Tx, strconv.FormatBool(i == len(f.Values)-1)})
 		}
 	}
 	cw.Flush()
