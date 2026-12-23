@@ -19,8 +19,11 @@ import (
 // tiers; overrides exist for tests and for anyone running their own node.
 type Endpoints struct {
 	Blockscout string // Etherscan-compatible API, default https://eth.blockscout.com/api
-	TronGrid   string // default https://api.trongrid.io
-	BSCRPC     string // default https://bsc-dataseed.binance.org/
+	// EthRPC is read when Blockscout refuses: only the blocks on the
+	// loaders' schedule, from where the previous report stopped.
+	EthRPC   string // default https://ethereum-rpc.publicnode.com
+	TronGrid string // default https://api.trongrid.io
+	BSCRPC   string // default https://bsc-dataseed.binance.org/
 	// PolygonRPC must serve eth_getLogs over old blocks; the Tenderly public
 	// gateway does, publicnode's free tier keeps only recent state.
 	PolygonRPC string // default https://gateway.tenderly.co/public/polygon
@@ -31,6 +34,9 @@ type Endpoints struct {
 func (e Endpoints) withDefaults() Endpoints {
 	if e.Blockscout == "" {
 		e.Blockscout = "https://eth.blockscout.com/api"
+	}
+	if e.EthRPC == "" {
+		e.EthRPC = "https://ethereum-rpc.publicnode.com"
 	}
 	if e.TronGrid == "" {
 		e.TronGrid = "https://api.trongrid.io"
@@ -95,7 +101,13 @@ type WalletReport struct {
 	// the wallet has been retired or has run out of gas.
 	Active    bool       `json:"active"`
 	Transfers []Transfer `json:"transfers"`
-	Error     string     `json:"error,omitempty"`
+	// Source is "blockscout" for a full transaction list, or "schedule"
+	// when Blockscout refused and only the blocks on the 1000-block
+	// schedule since the previous report were read from a node: pointers
+	// off the schedule and new transfers are then missing.
+	Source    string `json:"source,omitempty"`
+	ScannedTo uint64 `json:"scanned_to,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 // TronReport is one TRON memo index.
@@ -245,12 +257,40 @@ func weiToETH(s string) string {
 	return q.String() + "." + frac
 }
 
+func (w *Watcher) prevWallet(addr string) *WalletReport {
+	if w.Prev == nil {
+		return nil
+	}
+	for i := range w.Prev.Wallets {
+		if p := &w.Prev.Wallets[i]; p.Address == addr && p.Error == "" {
+			return p
+		}
+	}
+	return nil
+}
+
 func (w *Watcher) wallet(ctx context.Context, e Endpoints, x Watch, now time.Time) WalletReport {
-	rep := WalletReport{Address: strings.ToLower(x.Address), Label: x.Label, Periods: []Period{}, Transfers: []Transfer{}}
+	rep := WalletReport{Address: strings.ToLower(x.Address), Label: x.Label, Periods: []Period{}, Transfers: []Transfer{}, Source: "blockscout"}
 	txs, err := w.ethTxs(ctx, e, rep.Address)
 	if err != nil {
-		rep.Error = err.Error()
-		return rep
+		p := w.prevWallet(rep.Address)
+		if p == nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		from := p.ScannedTo
+		for _, pd := range p.Periods {
+			from = max(from, pd.LastBlock)
+		}
+		more, head, err2 := w.scheduleTxs(ctx, e, rep.Address, from+1, 1000, []uint64{999, 0, 1})
+		if err2 != nil {
+			rep.Error = err.Error() + "; schedule read: " + err2.Error()
+			return rep
+		}
+		rep.Pointers, rep.OnSchedule, rep.Marker = p.Pointers, p.OnSchedule, p.Marker
+		rep.Periods = append(rep.Periods, p.Periods...)
+		rep.Transfers = append(rep.Transfers, p.Transfers...)
+		rep.Source, rep.ScannedTo, txs = "schedule", head, more
 	}
 	sort.SliceStable(txs, func(i, j int) bool {
 		bi, _ := strconv.ParseUint(txs[i].Block, 10, 64)
@@ -399,6 +439,9 @@ type Stage struct {
 
 // IndexReport is one BSC-index wallet.
 type IndexReport struct {
+	// Source and ScannedTo work as in WalletReport, on the 256-block schedule.
+	Source     string  `json:"source,omitempty"`
+	ScannedTo  uint64  `json:"scanned_to,omitempty"`
 	Address    string  `json:"address"`
 	Label      string  `json:"label"`
 	Pointers   int     `json:"pointers"`
@@ -436,13 +479,44 @@ func hexUint(s string) uint64 {
 }
 
 func (w *Watcher) index(ctx context.Context, e Endpoints, x Watch, now time.Time) IndexReport {
-	rep := IndexReport{Address: strings.ToLower(x.Address), Label: x.Label, Stages: []Stage{}}
+	rep := IndexReport{Address: strings.ToLower(x.Address), Label: x.Label, Stages: []Stage{}, Source: "blockscout"}
+	pos := map[[2]uint64]int{}
 	txs, err := w.ethTxs(ctx, e, rep.Address)
 	if err != nil {
-		rep.Error = err.Error()
-		return rep
+		var p *IndexReport
+		if w.Prev != nil {
+			for i := range w.Prev.Indexes {
+				if q := &w.Prev.Indexes[i]; q.Address == rep.Address && q.Error == "" {
+					p = q
+				}
+			}
+		}
+		if p == nil {
+			rep.Error = err.Error()
+			return rep
+		}
+		// The schedule block each stage was last pointed to is not kept, so
+		// resume from the report's own mark, or from its time.
+		from := p.ScannedTo
+		if from == 0 {
+			from, err = w.ethBlockAt(ctx, e, p.lastPointer())
+			if err != nil {
+				rep.Error = "schedule read: " + err.Error()
+				return rep
+			}
+		}
+		more, head, err2 := w.scheduleTxs(ctx, e, rep.Address, from+1, 256, []uint64{5, 6, 7})
+		if err2 != nil {
+			rep.Error = "schedule read: " + err2.Error()
+			return rep
+		}
+		rep.Pointers, rep.OnSchedule = p.Pointers, p.OnSchedule
+		for _, st := range p.Stages {
+			pos[[2]uint64{st.BSCBlock, uint64(st.TxIndex)}] = len(rep.Stages)
+			rep.Stages = append(rep.Stages, st)
+		}
+		rep.Source, rep.ScannedTo, txs = "schedule", head, more
 	}
-	pos := map[[2]uint64]int{}
 	for _, t := range txs {
 		// Unlike NullReceiver these pointers carry a token amount (500 wei),
 		// so any outgoing, successful transaction counts.
@@ -471,6 +545,9 @@ func (w *Watcher) index(ctx context.Context, e Endpoints, x Watch, now time.Time
 	}
 	for i := range rep.Stages {
 		st := &rep.Stages[i]
+		if st.BSCTx != "" {
+			continue // carried over from the previous report
+		}
 		raw, err := w.bscRPC(ctx, e, "eth_getBlockByNumber", fmt.Sprintf("0x%x", st.BSCBlock), false)
 		if err != nil {
 			rep.Error = err.Error()
@@ -506,4 +583,119 @@ func (w *Watcher) index(ctx context.Context, e Endpoints, x Watch, now time.Time
 		rep.Active = now.Sub(last) < 24*time.Hour
 	}
 	return rep
+}
+
+// lastPointer is when an index was last seen pointing anywhere.
+func (r *IndexReport) lastPointer() time.Time {
+	var t time.Time
+	for _, s := range r.Stages {
+		if s.Last.After(t) {
+			t = s.Last
+		}
+	}
+	return t
+}
+
+func (w *Watcher) ethRPC(ctx context.Context, e Endpoints, method string, params ...any) (json.RawMessage, error) {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	raw, _, err := w.C.Do(ctx, source.Request{Method: http.MethodPost, URL: e.EthRPC, Body: body,
+		Header: http.Header{"Content-Type": {"application/json"}}})
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("eth rpc: %w", err)
+	}
+	if resp.Error != nil {
+		return nil, fmt.Errorf("eth rpc: %s", resp.Error.Message)
+	}
+	return resp.Result, nil
+}
+
+func (w *Watcher) ethHead(ctx context.Context, e Endpoints) (uint64, error) {
+	raw, err := w.ethRPC(ctx, e, "eth_blockNumber")
+	if err != nil {
+		return 0, err
+	}
+	var h string
+	_ = json.Unmarshal(raw, &h)
+	if n := hexUint(h); n > 0 {
+		return n, nil
+	}
+	return 0, fmt.Errorf("eth rpc: bad block number %s", raw)
+}
+
+// ethBlockAt estimates the block mined at t from the head, at 12 seconds a
+// block, and steps back a day so a resume never starts after t.
+func (w *Watcher) ethBlockAt(ctx context.Context, e Endpoints, t time.Time) (uint64, error) {
+	head, err := w.ethHead(ctx, e)
+	if err != nil {
+		return 0, err
+	}
+	back := uint64(time.Since(t)/(12*time.Second)) + 7200
+	if back >= head {
+		return 0, nil
+	}
+	return head - back, nil
+}
+
+// scheduleTxs reads the blocks from `from` to the head whose number modulo
+// `every` is one of `offsets` and returns the transactions addr sent in
+// them, in the shape Blockscout gives. This is how the loaders themselves
+// find the pointers, so the current one is never missed.
+func (w *Watcher) scheduleTxs(ctx context.Context, e Endpoints, addr string, from, every uint64, offsets []uint64) ([]ethTx, uint64, error) {
+	head, err := w.ethHead(ctx, e)
+	if err != nil {
+		return nil, 0, err
+	}
+	var blocks []uint64
+	for b := from - from%every; b <= head+every; b += every {
+		for _, o := range offsets {
+			n := b + o
+			if o > every/2 {
+				n = b + o - every // 999 belongs to the slot of the next multiple
+			}
+			if n >= from && n <= head {
+				blocks = append(blocks, n)
+			}
+		}
+	}
+	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
+	var out []ethTx
+	for _, n := range blocks {
+		raw, err := w.ethRPC(ctx, e, "eth_getBlockByNumber", fmt.Sprintf("0x%x", n), true)
+		if err != nil {
+			return nil, 0, fmt.Errorf("block %d: %w", n, err)
+		}
+		var blk struct {
+			Timestamp    string `json:"timestamp"`
+			Transactions []struct {
+				Hash  string `json:"hash"`
+				From  string `json:"from"`
+				To    string `json:"to"`
+				Value string `json:"value"`
+			} `json:"transactions"`
+		}
+		if err := json.Unmarshal(raw, &blk); err != nil {
+			return nil, 0, fmt.Errorf("block %d: %w", n, err)
+		}
+		for _, t := range blk.Transactions {
+			if strings.ToLower(t.From) != addr {
+				continue
+			}
+			v, _ := new(big.Int).SetString(strings.TrimPrefix(t.Value, "0x"), 16)
+			if v == nil {
+				v = new(big.Int)
+			}
+			out = append(out, ethTx{Hash: t.Hash, Block: strconv.FormatUint(n, 10), TimeStamp: strconv.FormatUint(hexUint(blk.Timestamp), 10),
+				From: t.From, To: t.To, Value: v.String()})
+		}
+	}
+	return out, head, nil
 }

@@ -299,7 +299,14 @@ Polygon wallet 0x62306bbaac0508d3be1647adeadc74ca43cacb41: nonce 30, 0 new since
 
 Reading every log since a deployment takes hundreds of requests. Pass the
 previous `-json` report with `-prev` and the scans start after the block it
-reached, which on a six-hour schedule is a handful of requests:
+reached, which on a six-hour schedule is a handful of requests. `-prev` also
+covers Blockscout refusing requests, which it started doing behind a
+Cloudflare challenge in December 2026: the NullReceiver wallets and the BSC
+index are then read the way the loaders read them, from the blocks on their
+1000-block and 256-block schedules, on a public Ethereum node, after the
+previous report. The current C2 is never missed that way; pointers off the
+schedule and new transfers are, and the report marks those wallets with
+`"source": "schedule"`.
 
 ```
 $ prowl deaddrop -config ottercandy -prev last.json -json now.json -feeds-csv panel.csv

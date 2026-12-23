@@ -267,3 +267,65 @@ func TestBuiltinConfig(t *testing.T) {
 		t.Fatal("missing builtin accepted")
 	}
 }
+
+// When Blockscout refuses (it went behind a Cloudflare challenge in
+// December 2026), the wallet is read from the schedule blocks a node serves,
+// starting after the previous report, and keeps that report's history.
+func TestWalletScheduleFallback(t *testing.T) {
+	const wallet = "0x1eef0849eda15d87f64e51c73c8442cf3c8bcef3"
+	newC2 := recipient([4]byte{203, 0, 113, 9}, [4]byte{203, 0, 113, 9}, "helloipbot!!")
+	var blocksRead []uint64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/eth/api") {
+			http.Error(w, "<title>Just a moment...</title>", http.StatusForbidden)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		var req struct {
+			Method string            `json:"method"`
+			Params []json.RawMessage `json:"params"`
+		}
+		_ = json.Unmarshal(b, &req)
+		switch req.Method {
+		case "eth_blockNumber":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x16e3a65"}`) // 24001125
+		case "eth_getBlockByNumber":
+			var hexn string
+			_ = json.Unmarshal(req.Params[0], &hexn)
+			n := hexUint(hexn)
+			blocksRead = append(blocksRead, n)
+			txs := []map[string]string{{"hash": "0xaa", "from": "0x000000000000000000000000000000000000beef", "to": newC2, "value": "0x0"}}
+			if n == 24001000 {
+				txs = append(txs, map[string]string{"hash": fmt.Sprintf("0x%064x", n), "from": wallet, "to": newC2, "value": "0x0"})
+			}
+			json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"timestamp": fmt.Sprintf("0x%x", 1790000000+n-24000000), "transactions": txs}})
+		default:
+			t.Errorf("unexpected rpc %s", b)
+		}
+	}))
+	defer srv.Close()
+	old := Period{C2: "95.135.181.84", IP1: "95.135.181.84", IP2: "95.135.181.84", Txs: 10, FirstBlock: 23990000, LastBlock: 23999999,
+		First: time.Unix(1789990000, 0).UTC(), Last: time.Unix(1789999999, 0).UTC()}
+	prev := &Report{Wallets: []WalletReport{{Address: wallet, Pointers: 10, OnSchedule: 10, Marker: "helloipbot!!", Periods: []Period{old},
+		Transfers: []Transfer{{Direction: "in", ValueETH: "0.06"}}}}}
+	cfg := &Config{Name: "test", NullReceiver: []Watch{{Address: wallet}}}
+	w := &Watcher{C: source.NewClient(nil, false), Prev: prev, Now: func() time.Time { return time.Unix(1790001200, 0) },
+		E: Endpoints{Blockscout: srv.URL + "/eth/api", EthRPC: srv.URL + "/rpc"}}
+	w.C.Retries = 0
+	r := w.Run(context.Background(), cfg)
+	x := r.Wallets[0]
+	if x.Error != "" {
+		t.Fatal(x.Error)
+	}
+	// From block 24000000 (after the last known pointer at 23999999) to the
+	// head 24001125: 24000000, 24000001, 24000999, 24001000, 24001001.
+	if fmt.Sprint(blocksRead) != "[24000000 24000001 24000999 24001000 24001001]" {
+		t.Fatalf("blocks read %v", blocksRead)
+	}
+	if x.Source != "schedule" || x.ScannedTo != 24001125 || x.Pointers != 11 || len(x.Periods) != 2 || len(x.Transfers) != 1 {
+		t.Fatalf("report %+v", x)
+	}
+	if x.Current == nil || x.Current.C2 != "203.0.113.9" || !x.Active {
+		t.Fatalf("current %+v active %v", x.Current, x.Active)
+	}
+}
