@@ -223,7 +223,7 @@ func fakePolygon(t *testing.T, head uint64, logs []map[string]any, call string) 
 			for _, l := range logs {
 				n := hexUint(l["blockNumber"].(string))
 				topic := l["topics"].([]string)[0]
-				if n < lo || n > hi || len(f.Topics) == 0 || !slices.Contains(f.Topics[0], topic) || !slices.Contains(f.Address, l["address"].(string)) {
+				if n < lo || n > hi || len(f.Topics) == 0 || !slices.Contains(f.Topics[0], topic) || (len(f.Address) > 0 && !slices.Contains(f.Address, l["address"].(string))) {
 					continue
 				}
 				in = append(in, l)
@@ -308,5 +308,29 @@ func TestFeeds(t *testing.T) {
 	r2 := w.Run(context.Background(), cfg)
 	if n := windows.Load(); n != 0 || len(r2.Feeds[0].Values) != 2 {
 		t.Fatalf("resume: %d windows, %d values", n, len(r2.Feeds[0].Values))
+	}
+}
+
+func TestTopicScan(t *testing.T) {
+	const topic = "0x0e540ff014403c501655ba5fcd7f36ec5f6df99f851e513e7d6c4c93da112174"
+	ev := func(addr string, block uint64, old, cur string) map[string]any {
+		return map[string]any{"address": addr, "topics": []string{topic}, "data": abiStrings(old, cur), "blockNumber": fmt.Sprintf("0x%x", block),
+			"blockTimestamp": fmt.Sprintf("0x%x", 1780000000+block-88000000), "transactionHash": fmt.Sprintf("0x%064x", block), "logIndex": "0x0"}
+	}
+	const a, b = "0x00000000000000000000000000000000000000aa", "0x00000000000000000000000000000000000000bb"
+	logs := []map[string]any{ev(a, 88010000, "https://one.example", "https://two.example"), ev(b, 88020000, "https://x.example", "https://y.example"),
+		ev(a, 88030000, "https://two.example", "https://three.example"), ev(b, 88090000, "https://y.example", "https://z.example")}
+	srv, windows := fakePolygon(t, 88100000, logs, "0x")
+	defer srv.Close()
+	w := &Watcher{C: source.NewClient(nil, false), E: Endpoints{PolygonRPC: srv.URL, PolygonFallback: srv.URL}}
+	got, end, err := w.TopicScan(context.Background(), []string{strings.ToUpper(topic[:2]) + topic[2:]}, 88000000, 88050000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if end != 88050000 || windows.Load() != 6 {
+		t.Fatalf("end %d, %d windows", end, windows.Load())
+	}
+	if len(got) != 2 || got[0].Address != a || got[0].Events != 2 || got[0].LastValues[1] != "https://three.example" || got[1].Events != 1 {
+		t.Fatalf("got %+v", got)
 	}
 }

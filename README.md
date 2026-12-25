@@ -312,6 +312,15 @@ schedule and new transfers are, and the report marks those wallets with
 $ prowl deaddrop -config ottercandy -prev last.json -json now.json -feeds-csv panel.csv
 ```
 
+To find contracts nobody has listed yet, `prowl topics` scans Polygon for an
+event signature with no address filter: every resolver of one kit, every
+panel contract of one ClickFix service. The `topic scan` workflow runs it from
+a GitHub runner and keeps the output on the `scans` branch.
+
+```
+$ prowl topics -topic 0x0e540ff0... -from 80000000 -json panels.json
+```
+
 The lists live in `internal/deaddrop/builtin/` (`polinrider`, `ottercandy`);
 `-config file.yaml` takes your own. Only Blockscout, TronGrid and public BSC
 and Polygon nodes are contacted. Old Polygon logs need a node that keeps

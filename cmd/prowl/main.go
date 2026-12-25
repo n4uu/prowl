@@ -58,6 +58,8 @@ func main() {
 		err = runProfile(os.Args[2:])
 	case "deaddrop":
 		err = runDeaddrop(ctx, os.Args[2:])
+	case "topics":
+		err = runTopics(ctx, os.Args[2:])
 	case "version", "-version", "--version":
 		fmt.Printf("prowl %s\n", version)
 		return
@@ -85,6 +87,7 @@ usage:
   prowl probe <ip:port>...               actively check for a live Engine.IO server (touches the target)
   prowl profile [name|file.yaml]         print a builtin profile, or validate your own
   prowl deaddrop [flags]                 read the campaign's blockchain dead drops: C2 history, new stages
+  prowl topics -topic <0x..> [flags]     find every Polygon contract that emits an event, e.g. all resolvers of one kit
   prowl version
 
 ThreatFox and URLhaus need an abuse.ch Auth-Key in ABUSECH_AUTH_KEY
@@ -538,4 +541,55 @@ func runDeaddrop(ctx context.Context, args []string) error {
 		}
 	}
 	return nil
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func runTopics(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("topics", flag.ExitOnError)
+	var topics multiFlag
+	fs.Var(&topics, "topic", "event topic (32-byte hex); repeat for several")
+	from := fs.Uint64("from", 0, "first block")
+	to := fs.Uint64("to", 0, "last block (default: the head)")
+	jsonOut := fs.String("json", "", "write the contracts found as JSON to this file")
+	polyRPC := fs.String("polygon-rpc", "", "Polygon JSON-RPC endpoint that serves old logs (default: Tenderly public gateway)")
+	workers := fs.Int("workers", 4, "eth_getLogs windows in flight")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: prowl topics -topic <0x...> -from <block> [flags]\n\nScans Polygon logs in 10,000-block windows for the topics, with no address filter, and lists every contract that emitted them. Public nodes only.")
+		fs.PrintDefaults()
+	}
+	fs.Parse(args)
+	if len(topics) == 0 || *from == 0 {
+		fs.Usage()
+		return errors.New("need at least one -topic and -from")
+	}
+	c := source.NewClient(nil, false)
+	c.UserAgent = "prowl/" + version + " (+https://github.com/n4uu/prowl)"
+	w := &deaddrop.Watcher{C: c, E: deaddrop.Endpoints{PolygonRPC: *polyRPC}, PolygonWorkers: *workers}
+	found, end, err := w.TopicScan(ctx, topics, *from, *to)
+	for _, x := range found {
+		last := ""
+		if n := len(x.LastValues); n > 0 {
+			last = x.LastValues[n-1]
+		}
+		fmt.Printf("%s  %s  %4d events  %s .. %s  %s\n", x.Address, x.Topic[:10], x.Events, x.First.Format("2006-01-02"), x.Last.Format("2006-01-02"), last)
+	}
+	fmt.Fprintf(os.Stderr, "%d contracts, blocks %d-%d\n", len(found), *from, end)
+	if *jsonOut != "" {
+		b, _ := json.MarshalIndent(map[string]any{"topics": topics, "from": *from, "to": end, "error": errString(err), "contracts": found}, "", "  ")
+		if werr := os.WriteFile(*jsonOut, append(b, '\n'), 0o644); werr != nil {
+			return werr
+		}
+	}
+	return err
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }

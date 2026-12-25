@@ -137,6 +137,12 @@ func (w *Watcher) polyRPCAt(ctx context.Context, endpoint, method string, params
 // scanLogs pulls every log the addresses emitted with one of the topics
 // from block `from` to the head, one 10,000-block window at a time.
 func (w *Watcher) scanLogs(ctx context.Context, e Endpoints, addrs []string, topics []string, from uint64) ([]polyLog, uint64, error) {
+	return w.scanLogsTo(ctx, e, addrs, topics, from, 0)
+}
+
+// scanLogsTo is scanLogs up to block `to` (0: the head). With no addresses
+// it finds every contract that emitted one of the topics.
+func (w *Watcher) scanLogsTo(ctx context.Context, e Endpoints, addrs []string, topics []string, from, to uint64) ([]polyLog, uint64, error) {
 	raw, err := w.polyRPC(ctx, e, "eth_blockNumber")
 	if err != nil {
 		return nil, 0, err
@@ -147,7 +153,9 @@ func (w *Watcher) scanLogs(ctx context.Context, e Endpoints, addrs []string, top
 	if head == 0 {
 		return nil, 0, fmt.Errorf("polygon rpc: bad block number %s", raw)
 	}
-
+	if to > 0 && to < head {
+		head = to
+	}
 	type window struct{ lo, hi uint64 }
 	var windows []window
 	for lo := from; lo <= head; lo += logWindow {
@@ -174,10 +182,12 @@ func (w *Watcher) scanLogs(ctx context.Context, e Endpoints, addrs []string, top
 			defer wg.Done()
 			for win := range next {
 				filter := map[string]any{
-					"address":   addrs,
 					"topics":    []any{topics},
 					"fromBlock": fmt.Sprintf("0x%x", win.lo),
 					"toBlock":   fmt.Sprintf("0x%x", win.hi),
+				}
+				if len(addrs) > 0 {
+					filter["address"] = addrs
 				}
 				raw, err := w.polyRPC(ctx, e, "eth_getLogs", filter)
 				var got []polyLog
@@ -526,4 +536,55 @@ func (w *Watcher) feeds(ctx context.Context, e Endpoints, fs []Feed, prev []Feed
 		out = append(out, rep)
 	}
 	return out
+}
+
+// Emitter is one contract found by a topic scan.
+type Emitter struct {
+	Address    string    `json:"address"`
+	Topic      string    `json:"topic"`
+	Events     int       `json:"events"`
+	First      time.Time `json:"first"`
+	FirstBlock uint64    `json:"first_block"`
+	FirstTx    string    `json:"first_tx"`
+	Last       time.Time `json:"last"`
+	LastBlock  uint64    `json:"last_block"`
+	// FirstValues and LastValues are the strings in the first and last
+	// event's data, when it holds only strings.
+	FirstValues []string `json:"first_values,omitempty"`
+	LastValues  []string `json:"last_values,omitempty"`
+}
+
+// TopicScan finds every Polygon contract that emitted one of the topics
+// between two blocks (to 0: the head), with when it started and stopped and
+// what its first and last events said.
+func (w *Watcher) TopicScan(ctx context.Context, topics []string, from, to uint64) ([]Emitter, uint64, error) {
+	e := w.E.withDefaults()
+	for i := range topics {
+		topics[i] = strings.ToLower(topics[i])
+	}
+	logs, end, err := w.scanLogsTo(ctx, e, nil, topics, from, to)
+	by := map[string]*Emitter{}
+	var order []string
+	for _, l := range logs {
+		if len(l.Topics) == 0 {
+			continue
+		}
+		k := strings.ToLower(l.Address) + l.Topics[0]
+		ts := time.Unix(int64(hexUint(l.BlockTimestamp)), 0).UTC()
+		vals, _ := DecodeABIStrings(l.Data)
+		x := by[k]
+		if x == nil {
+			x = &Emitter{Address: strings.ToLower(l.Address), Topic: l.Topics[0], First: ts, FirstBlock: hexUint(l.BlockNumber), FirstTx: l.TxHash, FirstValues: vals}
+			by[k] = x
+			order = append(order, k)
+		}
+		x.Events++
+		x.Last, x.LastBlock, x.LastValues = ts, hexUint(l.BlockNumber), vals
+	}
+	out := make([]Emitter, 0, len(order))
+	for _, k := range order {
+		out = append(out, *by[k])
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].FirstBlock < out[j].FirstBlock })
+	return out, end, err
 }

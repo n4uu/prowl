@@ -1,0 +1,71 @@
+# Manual topic scans: run `prowl topics` from a GitHub runner, where the
+# public Polygon gateway answers, and keep the result on the scans branch.
+name: topic scan
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: Output name (lowercase letters, digits, hyphens)
+        required: true
+      topics:
+        description: Event topics, space-separated (0x + 64 hex each)
+        required: true
+      from:
+        description: First block
+        required: true
+      to:
+        description: Last block (0 = head)
+        required: false
+        default: "0"
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: validate inputs
+        env:
+          NAME: ${{ inputs.name }}
+          TOPICS: ${{ inputs.topics }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+        run: |
+          [[ "$NAME" =~ ^[a-z0-9-]{1,40}$ ]] || { echo "bad name"; exit 1; }
+          [[ "$FROM" =~ ^[0-9]+$ && "$TO" =~ ^[0-9]+$ ]] || { echo "bad block range"; exit 1; }
+          for t in $TOPICS; do [[ "$t" =~ ^0x[0-9a-fA-F]{64}$ ]] || { echo "bad topic $t"; exit 1; }; done
+      - name: scan
+        env:
+          NAME: ${{ inputs.name }}
+          TOPICS: ${{ inputs.topics }}
+          FROM: ${{ inputs.from }}
+          TO: ${{ inputs.to }}
+        run: |
+          args=()
+          for t in $TOPICS; do args+=(-topic "$t"); done
+          go run ./cmd/prowl topics "${args[@]}" -from "$FROM" -to "$TO" -workers 3 -json "$RUNNER_TEMP/$NAME.json" | tee "$RUNNER_TEMP/$NAME.txt"
+      - name: keep the result on the scans branch
+        if: always()
+        env:
+          NAME: ${{ inputs.name }}
+        run: |
+          [ -f "$RUNNER_TEMP/$NAME.json" ] || exit 0
+          git config user.name "n4uu"
+          git config user.email "n4uu@users.noreply.github.com"
+          if git fetch --depth 1 origin scans 2>/dev/null; then
+            git checkout -B scans FETCH_HEAD
+          else
+            git checkout --orphan scans
+            git rm -rf --quiet .
+          fi
+          mkdir -p scans
+          cp "$RUNNER_TEMP/$NAME.json" "$RUNNER_TEMP/$NAME.txt" scans/
+          git add scans
+          git commit -m "scan: $NAME" && git push origin scans
