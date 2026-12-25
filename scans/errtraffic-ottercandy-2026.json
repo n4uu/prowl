@@ -532,12 +532,12 @@
       "last": "2025-12-29T22:41:29Z",
       "last_block": 80964423,
       "first_values": [
-        "ping:https://api.telegram.org/bot7916167986:AAFgQ3jak6pzj5G4ZebHosfqTzbPq1fdW3Q/sendMessage?chat_id=7633062867\u0026text=NewBot",
-        "ping:https://api.telegram.org/bot7776543716:AAEO2DwrUjzTNVbfL1grvtqoF-YrD4BvpRM/sendMessage?chat_id=7816126061\u0026text=NewBotLoad"
+        "ping:https://api.telegram.org/bot<token redacted>/sendMessage?chat_id=7633062867\u0026text=NewBot",
+        "ping:https://api.telegram.org/bot<token redacted>/sendMessage?chat_id=7816126061\u0026text=NewBotLoad"
       ],
       "last_values": [
-        "ping:https://api.telegram.org/bot7916167986:AAFgQ3jak6pzj5G4ZebHosfqTzbPq1fdW3Q/sendMessage?chat_id=7633062867\u0026text=NewBot",
-        "ping:https://api.telegram.org/bot7776543716:AAEO2DwrUjzTNVbfL1grvtqoF-YrD4BvpRM/sendMessage?chat_id=7816126061\u0026text=NewBotLoad"
+        "ping:https://api.telegram.org/bot<token redacted>/sendMessage?chat_id=7633062867\u0026text=NewBot",
+        "ping:https://api.telegram.org/bot<token redacted>/sendMessage?chat_id=7816126061\u0026text=NewBotLoad"
       ]
     },
     {
